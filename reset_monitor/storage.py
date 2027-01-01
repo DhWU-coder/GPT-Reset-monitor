@@ -22,20 +22,12 @@ def now() -> int:
     return int(time.time())
 
 
-class Settings(BaseModel):
-    """空密钥表示沿用已有值，接口从不回显明文。"""
+class ApiConnection(BaseModel):
+    """模型列表查询和正式保存共用地址校验与密钥复用规则。"""
 
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
-    interval: int = Field(default=120, ge=60, le=3600)
-    provider: Literal["codex", "api", "off"] = "codex"
-    codex_model: str = Field(default="", max_length=100, pattern=r"^[\w./:-]*$")
-    api_model: str = Field(default="gpt-5-mini", min_length=1, max_length=100)
-    base_url: str = "https://api.openai.com/v1"
+    base_url: str
     api_key: str = Field(default="", max_length=1024)
-    x_token: str = Field(default="", max_length=1024)
-    x_enabled: bool = False
-    notifications: bool = True
-    quota: bool = True
 
     @field_validator("base_url")
     @classmethod
@@ -51,6 +43,24 @@ class Settings(BaseModel):
         ):
             raise ValueError("请使用 HTTPS 地址或本机 HTTP 地址")
         return url.rstrip("/")
+
+    def resolve_key(self, saved: "ApiConnection") -> str:
+        # 比较完整地址（含路径），防止旧密钥随地址切换而泄露。
+        return self.api_key or (saved.api_key if self.base_url == saved.base_url else "")
+
+
+class Settings(ApiConnection):
+    """空密钥表示沿用已有值，接口从不回显明文。"""
+
+    base_url: str = "https://api.openai.com/v1"
+    interval: int = Field(default=120, ge=60, le=3600)
+    provider: Literal["codex", "api", "off"] = "codex"
+    codex_model: str = Field(default="", max_length=100, pattern=r"^[\w./:-]*$")
+    api_model: str = Field(default="gpt-5-mini", min_length=1, max_length=100)
+    x_token: str = Field(default="", max_length=1024)
+    x_enabled: bool = False
+    notifications: bool = True
+    quota: bool = True
 
     def public(self) -> dict:
         return {

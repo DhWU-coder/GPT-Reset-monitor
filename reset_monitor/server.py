@@ -12,7 +12,7 @@ from pydantic import BaseModel, Field
 
 from . import intelligence, sources
 from .service import Monitor, describe
-from .storage import Settings, Store, home
+from .storage import ApiConnection, Settings, Store, home
 
 
 class Link(BaseModel):
@@ -71,6 +71,17 @@ def application(folder: Path | None = None):
         except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError) as exc:
             raise HTTPException(503, "模型列表暂不可用，可直接输入模型名") from exc
 
+    @app.post("/api/models")
+    async def api_models(connection: ApiConnection):
+        # 本机以请求体接收尚未保存的配置，密钥不进入 URL、返回值或数据库。
+        key = connection.resolve_key(monitor.store.settings)
+        if not key:
+            raise HTTPException(400, "请填写当前 API 地址对应的密钥")
+        try:
+            return await intelligence.api_models(monitor.client, connection.base_url, key)
+        except (httpx.HTTPError, httpx.InvalidURL, ValueError, TypeError) as exc:
+            raise HTTPException(502, "无法读取 API 模型列表，可直接输入模型名") from exc
+
     @app.post("/api/refresh")
     async def refresh():
         monitor.refresh()
@@ -80,8 +91,8 @@ def application(folder: Path | None = None):
     async def configure(config: Settings, clear_api: bool = False, clear_x: bool = False):
         store = monitor.store
         old = store.settings
-        if not config.api_key and not clear_api and old.base_url == config.base_url:
-            config.api_key = old.api_key
+        if not clear_api:
+            config.api_key = config.resolve_key(old)
         if not config.x_token and not clear_x:
             config.x_token = old.x_token
         if config.provider == "api" and not config.api_key:

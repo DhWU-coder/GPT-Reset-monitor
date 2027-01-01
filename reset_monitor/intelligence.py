@@ -140,6 +140,28 @@ async def cli_model(settings, payload):
             await terminate(proc)
 
 
+async def api_models(client, base_url: str, api_key: str):
+    """按 OpenAI 兼容协议发现模型，不请求推理，也不跟随重定向。"""
+    response = await client.get(
+        base_url + "/models",
+        headers={"Authorization": "Bearer " + api_key},
+        timeout=8,
+        follow_redirects=False,
+    )
+    payload = response.raise_for_status().json()
+    rows = payload.get("data") if isinstance(payload, dict) else payload
+    if not isinstance(rows, list):
+        raise TypeError("模型列表格式不正确")
+    # 兼容直接返回标识符列表的网关，不把上游的其他元数据透传给页面。
+    models = {}
+    for row in rows:
+        name = row.get("id") if isinstance(row, dict) else row
+        if isinstance(name, str) and name.strip():
+            name = name.strip()
+            models[name] = {"id": name}
+    return list(models.values())
+
+
 async def analyze(client, settings: Settings, targets, context):
     payload = json.dumps(
         {"targets": list(map(compact, targets)), "context": list(map(compact, context))},

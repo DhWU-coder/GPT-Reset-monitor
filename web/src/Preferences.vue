@@ -1,7 +1,7 @@
 <script setup lang="ts">
-import { reactive, ref } from 'vue'
-import CodexModelPicker from './CodexModelPicker.vue'
-import { request, stamp, type Dashboard } from './data'
+import { computed, reactive, ref, watch } from 'vue'
+import ModelPicker from './ModelPicker.vue'
+import { request, stamp, type Dashboard, type ModelOption } from './data'
 
 const props = defineProps<{ data: Dashboard }>()
 const emit = defineEmits<{ saved: [] }>()
@@ -11,6 +11,25 @@ const error = ref('')
 const saving = ref(false)
 const clearApi = ref(false)
 const clearX = ref(false)
+const apiAddress = computed(() => config.base_url.trim().replace(/\/+$/, ''))
+const reuseKey = computed(() => has_api_key && !clearApi.value && apiAddress.value === initial.base_url)
+// 切换地址时同时丢弃旧地址下尚未保存的密钥。
+watch(
+  apiAddress,
+  () => {
+    config.api_key = ''
+  },
+  { flush: 'sync' },
+)
+
+const loadCodex = () => request<ModelOption[]>('codex/models')
+const loadApi = computed(() => {
+  const base_url = apiAddress.value
+  const api_key = config.api_key.trim()
+  if (!base_url || (!api_key && !reuseKey.value)) return undefined
+  // 展开下拉框时才查询，避免用户输入密钥时逐字符发起请求。
+  return () => request<ModelOption[]>('models', { base_url, api_key })
+})
 const names: Record<string, string> = {
   feed: 'Tibo 动态',
   history: 'NextReset',
@@ -45,17 +64,18 @@ async function save() {
         <option value="off">关闭模型分析</option>
       </select></label
     >
-    <CodexModelPicker v-if="config.provider === 'codex'" v-model="config.codex_model" />
+    <ModelPicker v-if="config.provider === 'codex'" v-model="config.codex_model" :load="loadCodex" />
     <template v-if="config.provider === 'api'">
       <label>API 地址<input type="url" required v-model="config.base_url" /></label>
-      <label>模型<input required v-model="config.api_model" /></label>
       <label
         >API Key<input
           type="password"
           autocomplete="new-password"
-          :placeholder="has_api_key ? '已保存，更换地址时请重新填写' : '请输入密钥'"
+          :required="!reuseKey"
+          :placeholder="reuseKey ? '已保存，留空继续使用' : '请输入当前地址对应的密钥'"
           v-model="config.api_key"
       /></label>
+      <ModelPicker api v-model="config.api_model" :load="loadApi" />
     </template>
     <label class="toggle">读取个人 Codex 额度<input type="checkbox" v-model="config.quota" /></label>
     <label class="toggle">macOS 重置通知<input type="checkbox" v-model="config.notifications" /></label>

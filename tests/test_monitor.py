@@ -103,6 +103,85 @@ class Logic(unittest.TestCase):
 
 
 class Remote(unittest.IsolatedAsyncioTestCase):
+    async def test_api_model_discovery(self):
+        # 兼容标准列表和简单数组，不转发上游元数据，也不跟随重定向。
+        def serve(request):
+            self.assertEqual(request.method, "GET")
+            self.assertEqual(request.headers["Authorization"], "Bearer demo-key")
+            self.assertNotIn("demo-key", str(request.url))
+            if request.url.path == "/v1/models":
+                return httpx.Response(
+                    200,
+                    json={
+                        "data": [
+                            {"id": "alpha", "owner": "private"},
+                            {"id": "alpha"},
+                            {},
+                            None,
+                            {"id": "beta"},
+                        ]
+                    },
+                )
+            if request.url.path == "/custom/models":
+                return httpx.Response(200, json=["abc", "def"])
+            if request.url.path == "/redirect/models":
+                return httpx.Response(302, headers={"location": "https://other.example/models"})
+            self.fail("不应向其他地址发起请求")
+
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(serve), follow_redirects=True
+        ) as client:
+            fetch = intelligence.api_models
+            self.assertEqual(
+                await fetch(client, "https://example.com/v1", "demo-key"),
+                [{"id": "alpha"}, {"id": "beta"}],
+            )
+            self.assertEqual(
+                await fetch(client, "https://example.com/custom", "demo-key"),
+                [{"id": "abc"}, {"id": "def"}],
+            )
+            with self.assertRaises(httpx.HTTPStatusError):
+                await fetch(client, "https://example.com/redirect", "demo-key")
+
+    async def test_api_model_credentials(self):
+        # 查询不写回试填的配置，地址或路径发生变化必须重新提供密钥。
+        with tempfile.TemporaryDirectory() as folder, patch.object(Monitor, "refresh"):
+            app = application(Path(folder))
+            async with (
+                app.router.lifespan_context(app),
+                httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=app),
+                    base_url="http://127.0.0.1",
+                    headers={"X-Reset-Monitor": "1"},
+                ) as client,
+            ):
+                base = "https://example.com/v1"
+                config = {"provider": "api", "base_url": base, "api_key": "saved-key"}
+                self.assertEqual((await client.post("/api/settings", json=config)).status_code, 200)
+                with patch.object(
+                    intelligence, "api_models", return_value=[{"id": "alpha"}]
+                ) as discover:
+                    for address in ("https://other.example/v1", base + "/other"):
+                        res = await client.post("/api/models", json={"base_url": address})
+                        self.assertEqual(res.status_code, 400)
+                    discover.assert_not_awaited()
+                    for key in ("", "new-key", ""):
+                        res = await client.post(
+                            "/api/models", json={"base_url": base + "/", "api_key": key}
+                        )
+                        self.assertEqual(res.json(), [{"id": "alpha"}])
+                        self.assertEqual(discover.await_args.args[1:], (base, key or "saved-key"))
+                    discover.side_effect = ValueError("saved-key")
+                    res = await client.post("/api/models", json={"base_url": base})
+                    self.assertEqual(res.status_code, 502)
+                    self.assertNotIn("saved-key", res.text)
+                res = await client.post(
+                    "/api/settings",
+                    json={"provider": "api", "base_url": base, "api_model": "custom/name"},
+                )
+                self.assertEqual(res.json()["api_model"], "custom/name")
+                self.assertNotIn("saved-key", res.text)
+
     async def test_codex_models(self):
         # 模拟两页结果，确认模型名、默认标记、重复项和隐藏模型的处理。
         send = AsyncMock(

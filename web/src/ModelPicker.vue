@@ -1,14 +1,16 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, ref } from 'vue'
+import { computed, nextTick, onMounted, ref, watch } from 'vue'
 import { Check, ChevronDown } from '@lucide/vue'
-import { request } from './data'
+import type { ModelOption } from './data'
 
-type Model = { id: string; is_default: boolean }
+const props = defineProps<{ api?: boolean; load?: () => Promise<ModelOption[]> }>()
+const field = props.api ? 'api-model' : 'codex-model'
+const label = props.api ? 'API 模型' : 'Codex 模型'
 const value = defineModel<string>({ required: true })
-const models = ref<Model[]>([])
+const models = ref<ModelOption[]>([])
 const input = ref<HTMLInputElement>()
 const open = ref(false)
-const loading = ref(true)
+const loading = ref(false)
 const failed = ref(false)
 const query = ref('')
 const active = ref(-1)
@@ -16,18 +18,46 @@ const active = ref(-1)
 // 留空跟随 CLI 默认值，显式选中当前默认模型则固定使用该型号。
 const options = computed(() => {
   const text = query.value.trim().toLowerCase()
-  if (!text) return [{ id: '', is_default: false }, ...models.value]
+  if (!text && !props.api) return [{ id: '', is_default: false }, ...models.value]
   return models.value.filter((m) => m.id.toLowerCase().includes(text))
 })
 
-onMounted(async () => {
+const message = computed(() => {
+  if (!props.load) return '填写 API 地址和密钥后可获取列表，也可以直接输入模型名'
+  if (loading.value) return props.api ? '正在获取 API 模型…' : '正在读取本机模型…'
+  if (failed.value) return '无法读取模型列表，可直接输入模型名'
+  if (!models.value.length) return '暂无可选模型，可直接输入模型名'
+  if (!options.value.length) return '没有匹配项，可直接保存输入的模型名'
+  return ''
+})
+
+// 地址或密钥变动即清空候选项，不覆盖正在编辑的模型名。
+watch(
+  () => props.load,
+  () => {
+    models.value = []
+    active.value = -1
+    loading.value = failed.value = false
+  },
+)
+
+async function loadOptions() {
+  const load = props.load
+  if (!load || loading.value || models.value.length) return
+  loading.value = true
+  failed.value = false
   try {
-    models.value = await request<Model[]>('codex/models')
+    const result = await load()
+    // 忽略上一个地址或密钥对应的迟到响应。
+    if (props.load === load) models.value = result
   } catch {
-    failed.value = true
+    if (props.load === load) failed.value = true
   } finally {
-    loading.value = false
+    if (props.load === load) loading.value = false
   }
+}
+onMounted(() => {
+  if (!props.api) loadOptions()
 })
 
 function show() {
@@ -36,6 +66,7 @@ function show() {
     query.value = ''
     active.value = -1
     open.value = true
+    loadOptions()
   }
 }
 function toggle() {
@@ -78,18 +109,19 @@ function navigate(event: KeyboardEvent) {
 
 <template>
   <div class="relative min-w-0">
-    <label for="codex-model">Codex 模型</label>
+    <label :for="field">{{ label }}</label>
     <div class="relative">
       <input
-        id="codex-model"
+        :id="field"
+        :required="api"
         ref="input"
         v-model="value"
         role="combobox"
         aria-autocomplete="list"
-        aria-controls="codex-models"
+        :aria-controls="field + 's'"
         :aria-expanded="open"
         :aria-activedescendant="open && active >= 0 ? 'model-option-' + active : undefined"
-        placeholder="使用 CLI 默认模型"
+        :placeholder="api ? '选择或输入模型名' : '使用 CLI 默认模型'"
         autocomplete="off"
         spellcheck="false"
         maxlength="100"
@@ -110,7 +142,7 @@ function navigate(event: KeyboardEvent) {
       </button>
     </div>
     <div v-show="open" class="picker" @mousedown.prevent>
-      <ul id="codex-models" role="listbox" aria-label="可选 Codex 模型">
+      <ul :id="field + 's'" role="listbox" :aria-label="'可选 ' + label">
         <li
           v-for="(model, index) in options"
           :id="'model-option-' + index"
@@ -125,28 +157,15 @@ function navigate(event: KeyboardEvent) {
           <small v-if="model.is_default" class="ml-auto">默认</small>
         </li>
       </ul>
-      <small
-        role="status"
-        class="block px-3 py-2"
-        v-if="loading || failed || !models.length || !options.length"
-      >
-        {{
-          loading
-            ? '正在读取本机模型…'
-            : failed
-              ? '无法读取模型列表，可直接输入模型名'
-              : !models.length
-                ? '暂无可选模型，可直接输入模型名'
-                : '没有匹配项，可直接保存输入的模型名'
-        }}
-      </small>
+      <small v-if="message" role="status" class="block px-3 py-2">{{ message }}</small>
     </div>
   </div>
 </template>
 
 <style scoped>
 /* 浮层位于设置对话框内部，限制高度以便小屏操作。 */
-#codex-model {
+#codex-model,
+#api-model {
   padding-right: 40px;
 }
 .picker {

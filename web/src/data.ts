@@ -31,6 +31,8 @@ export type Event = {
   inferred?: boolean
   kind: 'banked' | 'completed'
 }
+// API 列表通常只提供标识符，CLI 还会标出默认模型。
+export type ModelOption = { id: string; is_default?: boolean }
 export type Settings = {
   interval: number
   provider: 'codex' | 'api' | 'off'
