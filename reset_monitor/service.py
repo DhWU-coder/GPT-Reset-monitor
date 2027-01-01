@@ -2,13 +2,15 @@
 
 import asyncio
 import logging
+import math
 import sys
-from contextlib import suppress
+import time
+from datetime import UTC, datetime
 
 import httpx
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 
-from . import intelligence, sources
+from . import intelligence, polling, sources
 from .storage import Store, now
 
 LOG = logging.getLogger(__name__)
@@ -109,42 +111,55 @@ class Monitor:
         self.store = store
         self.client = httpx.AsyncClient(headers={"User-Agent": "CodexResetMonitor/0.1"}, timeout=12)
         self.scheduler = AsyncIOScheduler()
-        self.worker = None
+        self.workers: dict[str, asyncio.Task] = {}
+        self.verification_lock = asyncio.Lock()
+        self.closing = False
         self.model_worker = None
         self.health = store.get("health", {})
 
     def status(self, name, error=None, **details):
         state = self.health.setdefault(name, {})
-        state.update(at=now(), error=error)
+        state.update(at=now(), error=error, **details)
         if not error:
-            state.update(ok=now(), **details)
+            state.update(ok=now(), failures=0, retry_at=0)
         else:
             LOG.warning("%s: %s", name, error)
         self.store.put("health", self.health)
 
+    def deadlines(self):
+        return {
+            name: polling.next_check(self.health.get(name, {}), period)
+            for name, period in polling.intervals(self.store.settings).items()
+        }
+
     def schedule(self):
-        self.scheduler.add_job(
-            self.tick,
-            "interval",
-            seconds=self.store.settings.interval,
-            replace_existing=True,
-            id="poll",
-            coalesce=True,
-            misfire_grace_time=None,
-        )
+        # 只在最近一个来源到期时唤醒，避免固定轮询造成小数分钟误差。
+        if self.closing or not self.scheduler.running:
+            return
+        pending = [at for name, at in self.deadlines().items() if name not in self.workers]
+        if pending:
+            self.scheduler.add_job(
+                self.tick,
+                "date",
+                run_date=datetime.fromtimestamp(max(time.time(), min(pending)), UTC),
+                replace_existing=True,
+                id="poll",
+                misfire_grace_time=None,
+            )
 
     async def start(self):
-        self.schedule()
         self.scheduler.start()
         self.refresh()
 
     async def close(self):
+        self.closing = True
         self.scheduler.shutdown(wait=False)
-        for task in (self.worker, self.model_worker):
-            if task and not task.done():
-                task.cancel()
-                with suppress(asyncio.CancelledError):
-                    await task
+        tasks = list(self.workers.values())
+        if self.running(self.model_worker):
+            tasks.append(self.model_worker)
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
         await self.client.aclose()
         self.store.db.close()
 
@@ -156,74 +171,151 @@ class Monitor:
         self.refresh()
 
     def refresh(self):
-        if not self.running(self.worker):
-            self.worker = asyncio.create_task(self.collect())
+        """定时检查、重启、设置变更和手动刷新共用同一套截止时间。"""
+        if self.closing:
+            return []
+        settings = self.store.settings
+        started = []
+        for name, due in self.deadlines().items():
+            if name not in self.workers and due <= time.time():
+                self.workers[name] = asyncio.create_task(self.poll(name, settings))
+                started.append(name)
+        self.schedule()
+        if not self.workers:
+            self.kick_model()
+        return started
 
     def kick_model(self):
-        if self.store.settings.provider != "off" and not self.running(self.model_worker):
+        if (
+            not self.closing
+            and not self.verification_lock.locked()
+            and self.store.settings.provider != "off"
+            and not self.running(self.model_worker)
+            and self.health.get("model", {}).get("retry_at", 0) <= now()
+            and self.store.posts("analysis IS NULL AND retry<=?", (now(),), 1)
+        ):
             self.model_worker = asyncio.create_task(self.classify())
 
-    async def collect(self):
-        settings = self.store.settings
-        jobs = {"feed": sources.timeline(self.client), "history": sources.history(self.client)}
-        if settings.x_enabled:
-            jobs["x"] = sources.official(
-                self.client, settings.x_token, self.store.get("uid"), self.store.get("cursor")
-            )
-        if settings.quota:
-            jobs["quota"] = intelligence.quota()
-        results = await asyncio.gather(*jobs.values(), return_exceptions=True)
-        found = {}
+    async def poll(self, name, settings):
+        # 请求开始前持久化时间。即使中途重启，也不会紧接着重复访问同一来源。
+        self.health.setdefault(name, {})["requested_at"] = time.time()
+        self.store.put("health", self.health)
         previous = self.store.get("last_sync")
-        for name, result in zip(jobs, results):
-            if isinstance(result, Exception):
-                self.status(name, describe(result))
-                continue
-            if name == "quota":
-                # 只提示观测到的增加，不能仅凭余额变化认定为额外重置。
-                old = self.store.get("quota", {})
-                for window in result["windows"]:
-                    prev = next(
-                        (w for w in old.get("windows", []) if w["minutes"] == window["minutes"]), None
+        try:
+            try:
+                if name == "quota":
+                    self.save_quota(await intelligence.quota())
+                    self.status(name)
+                elif name == "history":
+                    events, data_at = await sources.history(self.client)
+                    self.store.put("events", events)
+                    self.status(name, data_at=data_at)
+                elif name == "feed":
+                    rows, data_at, stale = await sources.timeline(self.client)
+                    self.save_posts(rows, previous)
+                    self.status(name, data_at=data_at, stale=stale)
+                elif name == "x":
+                    rows, uid, cursor = await sources.official(
+                        self.client, settings.x_token, self.store.get("uid"), self.store.get("cursor")
                     )
-                    if prev and prev["used"] > window["used"]:
-                        window["increased"] = now()
-                    elif prev and prev.get("increased"):
-                        window["increased"] = prev["increased"]
-                self.store.put("quota", result)
-                self.status(name)
-            elif name == "history":
-                events, data_at = result
-                self.store.put("events", events)
-                self.status(name, data_at=data_at)
-            elif name == "feed":
-                rows, data_at, stale = result
-                found.update({p["id"]: p for p in rows})
-                self.status(name, data_at=data_at, stale=stale)
-            else:
-                rows, uid, cursor = result
-                found.update({p["id"]: p for p in rows})
-                self.store.put("uid", uid)
-                self.status(name)
+                    self.save_posts(rows, previous)
+                    self.store.put("uid", uid)
+                    self.store.put("cursor", cursor)
+                    self.status(name)
+            except (
+                httpx.HTTPError,
+                OSError,
+                ValueError,
+                KeyError,
+                TypeError,
+                AttributeError,
+                RuntimeError,
+            ) as exc:
+                period = polling.intervals(settings)[name]
+                self.status(
+                    name,
+                    describe(exc),
+                    **polling.backoff(self.health[name], period, exc, math.ceil(time.time())),
+                )
+            self.store.put("checked", now())
+            if name != "quota":
+                # 不同来源可能同时发现同一条帖子，串行筛选尚未核验的 ID。
+                async with self.verification_lock:
+                    await self.verify_posts(previous)
+                    await self.send_pending()
+            self.kick_model()
+        finally:
+            self.workers.pop(name, None)
+            self.schedule()
+
+    def save_quota(self, result):
+        # 只提示观测到的增加，不能仅凭余额变化认定为额外重置。
+        old = self.store.get("quota", {})
+        for window in result["windows"]:
+            prev = next((w for w in old.get("windows", []) if w["minutes"] == window["minutes"]), None)
+            if prev and prev["used"] > window["used"]:
+                window["increased"] = now()
+            elif prev and prev.get("increased"):
+                window["increased"] = prev["increased"]
+        self.store.put("quota", result)
+
+    def save_posts(self, rows, previous):
         # 首次只分析最近的 12 条，历史从事件源回填，避免无上限调用。
-        selected = sorted(found.values(), key=lambda p: p["at"], reverse=True)
+        selected = sorted(rows, key=lambda p: p["at"], reverse=True)
         if not previous:
             selected = selected[:12]
         for row in selected:
             if not previous or row["at"] >= self.store.get("first_at", 0):
                 self.store.insert(row, bool(previous and row["at"] >= previous - 1800))
-        if found:
+        if selected:
             if not previous:
-                self.store.put("first_at", min(p["at"] for p in selected))
+                earliest = min(p["at"] for p in selected)
+                self.store.put("first_at", min(self.store.get("first_at", earliest), earliest))
             self.store.put("last_sync", now())
-        if "x" in jobs and not self.health["x"].get("error"):
-            self.store.put("cursor", cursor)
+
+    async def read_post(self, ident):
+        """自动核验和手动导入共享已核验原帖及 oEmbed 的退避状态。"""
+        cached = self.store.posts("id=? AND verified=1", (ident,), 1)
+        if cached:
+            return cached[0]
+        state = self.health.get("oembed", {})
+        if state.get("retry_at", 0) > now():
+            raise RuntimeError("X 原帖接口暂缓请求，请稍后再试")
+        try:
+            result = await sources.read_post(self.client, ident)
+            # 手动导入也能在冷却结束后恢复状态；同批其他请求触发的退避不能被覆盖。
+            current = self.health.get("oembed", {})
+            if current.get("error") and current.get("retry_at", 0) <= now():
+                self.status("oembed")
+            return result
+        except httpx.HTTPError as exc:
+            # 单帖被删除、设为私密等情况不影响其他帖子的核验。
+            transient = (
+                not isinstance(exc, httpx.HTTPStatusError)
+                or exc.response.status_code in (408, 429)
+                or exc.response.status_code >= 500
+            )
+            if transient:
+                current = self.health.get("oembed", {})
+                clock = math.ceil(time.time())
+                deadline = polling.retry_after(exc, clock)
+                if current.get("retry_at", 0) <= now():
+                    self.status("oembed", describe(exc), **polling.backoff(current, 60, exc, clock))
+                elif deadline > current["retry_at"]:
+                    self.status("oembed", describe(exc), retry_at=deadline)
+            raise
+
+    async def verify_posts(self, previous):
+        if self.health.get("oembed", {}).get("retry_at", 0) > now():
+            return
         # 若时间线出现缺口，补查另一来源中近期的原帖。
         candidates = {r["id"] for r in self.store.posts("verified=0 AND checked<?", (now() - 1800,), 12)}
+        missing = {k: v for k, v in self.store.get("missing_posts", {}).items() if v > now()}
         for event in self.store.get("events", [])[:5]:
             ident = event["post_id"]
             if (
                 ident
+                and ident not in missing
                 and (event["at"] or event["published"] or 0) > now() - 86400
                 and not self.store.posts("id=?", (ident,))
             ):
@@ -234,21 +326,24 @@ class Monitor:
             async def verify(ident):
                 async with sem:
                     try:
-                        result = await sources.read_post(self.client, ident)
+                        result = await self.read_post(ident)
                         self.store.insert(result, bool(previous and result["at"] >= previous - 1800))
                         return True
-                    except (httpx.HTTPError, ValueError, KeyError, TypeError):
+                    except (httpx.HTTPError, ValueError, KeyError, TypeError, RuntimeError):
+                        if self.health.get("oembed", {}).get("retry_at", 0) > now():
+                            return False
                         with self.store.db:
-                            self.store.db.execute(
+                            updated = self.store.db.execute(
                                 "UPDATE posts SET checked=? WHERE id=?", (now(), ident)
                             )
+                            if not updated.rowcount:
+                                missing[ident] = now() + 1800
                         return False
 
             checks = await asyncio.gather(*(verify(i) for i in candidates))
-            self.status("oembed", None if all(checks) else f"{checks.count(False)} 条未核验")
-        self.store.put("checked", now())
-        await self.send_pending()
-        self.kick_model()
+            self.store.put("missing_posts", missing)
+            if self.health.get("oembed", {}).get("retry_at", 0) <= now():
+                self.status("oembed", None if all(checks) else f"{checks.count(False)} 条未核验")
 
     async def classify(self):
         settings = self.store.settings
@@ -271,7 +366,9 @@ class Monitor:
             decisions = await intelligence.analyze(self.client, settings, targets, context)
         except (httpx.HTTPError, OSError, ValueError, KeyError, TypeError, RuntimeError) as exc:
             self.store.retry(ids)
-            self.status("model", describe(exc))
+            self.status(
+                "model", describe(exc), retry_at=polling.retry_after(exc, math.ceil(time.time()))
+            )
             return
         self.status("model", provider=settings.provider)
         for target in targets:
@@ -309,13 +406,16 @@ class Monitor:
     def snapshot(self):
         rows = self.store.posts()
         data = overview(self.store.get("events", []), rows, now())
+        health = dict(self.health)
+        for name, due in self.deadlines().items():
+            health[name] = {**health.get(name, {}), "next_at": due, "busy": name in self.workers}
         return {
             **data,
             "posts": rows,
-            "health": self.health,
+            "health": health,
             "checked": self.store.get("checked"),
             "quota": self.store.get("quota") if self.store.settings.quota else None,
-            "refreshing": self.running(self.worker),
+            "refreshing": bool(self.workers),
             "analyzing": self.running(self.model_worker),
             "settings": self.store.settings.public(),
         }

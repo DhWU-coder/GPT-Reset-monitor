@@ -84,13 +84,18 @@ def application(folder: Path | None = None):
 
     @app.post("/api/refresh")
     async def refresh():
-        monitor.refresh()
-        return {"ok": True}
+        # 缓存命中时不伪造新的检查时间。
+        started = monitor.refresh()
+        return {"ok": True, "started": started}
 
     @app.post("/api/settings")
     async def configure(config: Settings, clear_api: bool = False, clear_x: bool = False):
         store = monitor.store
         old = store.settings
+        # 旧页面或客户端未提交的周期保留原值。
+        for key in ("feed_interval", "history_interval", "quota_interval"):
+            if key not in config.model_fields_set:
+                setattr(config, key, getattr(old, key))
         if not clear_api:
             config.api_key = config.resolve_key(old)
         if not config.x_token and not clear_x:
@@ -101,9 +106,15 @@ def application(folder: Path | None = None):
             raise HTTPException(400, "开启 X API 需要 Bearer Token")
         store.put("settings", config.model_dump())
         if config != old:
-            monitor.schedule()
-            with store.db:
-                store.db.execute("UPDATE posts SET retry=0,attempts=0 WHERE analysis IS NULL")
+            # 改动检查间隔不应重置模型的失败计数。
+            if any(
+                getattr(config, k) != getattr(old, k)
+                for k in ("provider", "api_model", "codex_model", "base_url", "api_key")
+            ):
+                with store.db:
+                    store.db.execute("UPDATE posts SET retry=0,attempts=0 WHERE analysis IS NULL")
+                monitor.health.pop("model", None)
+                store.put("health", monitor.health)
             monitor.refresh()
         return config.public()
 
@@ -113,14 +124,14 @@ def application(folder: Path | None = None):
             ident = sources.post_id(body.url)
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
-        try:
-            row = await sources.read_post(monitor.client, ident)
-        except (ValueError, KeyError, TypeError, httpx.HTTPError) as exc:
-            raise HTTPException(502, "原帖读取失败，" + describe(exc)) from exc
-        store = monitor.store
-        store.insert(row)
-        with store.db:
-            store.db.execute("UPDATE posts SET retry=0 WHERE id=?", (ident,))
+        async with monitor.verification_lock:
+            try:
+                row = await monitor.read_post(ident)
+            except RuntimeError as exc:
+                raise HTTPException(429, str(exc)) from exc
+            except (ValueError, KeyError, TypeError, httpx.HTTPError) as exc:
+                raise HTTPException(502, "原帖读取失败，" + describe(exc)) from exc
+            monitor.store.insert(row)
         monitor.kick_model()
         return {"id": ident}
 

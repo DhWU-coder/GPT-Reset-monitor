@@ -5,9 +5,20 @@ import { request, stamp, type Dashboard, type ModelOption } from './data'
 
 const props = defineProps<{ data: Dashboard }>()
 const emit = defineEmits<{ saved: [] }>()
-const { has_api_key, has_x_token, interval, ...initial } = props.data.settings
+const { has_api_key, has_x_token, feed_interval, history_interval, quota_interval, ...initial } =
+  props.data.settings
 // 分钟显示到小数点后两位，再换算并四舍五入到整秒，能保留所有已有的秒数。
-const intervalMinutes = ref(Number((interval / 60).toFixed(2)))
+const minutes = (seconds: number) => Number((seconds / 60).toFixed(2))
+const periods = reactive({
+  feed_interval: minutes(feed_interval),
+  history_interval: minutes(history_interval),
+  quota_interval: minutes(quota_interval),
+})
+const intervals = [
+  { field: 'feed_interval', name: 'Tibo 动态', min: 1 },
+  { field: 'history_interval', name: 'NextReset', min: 5 },
+  { field: 'quota_interval', name: '个人额度', min: 1 },
+] as const
 const config = reactive({ ...initial, api_key: '', x_token: '' })
 const error = ref('')
 const saving = ref(false)
@@ -47,7 +58,9 @@ async function save() {
   try {
     await request('settings?clear_api=' + clearApi.value + '&clear_x=' + clearX.value, {
       ...config,
-      interval: Math.round(intervalMinutes.value * 60),
+      feed_interval: Math.round(periods.feed_interval * 60),
+      history_interval: Math.round(periods.history_interval * 60),
+      quota_interval: config.quota ? Math.round(periods.quota_interval * 60) : quota_interval,
     })
     emit('saved')
   } catch (e) {
@@ -59,10 +72,28 @@ async function save() {
 </script>
 <template>
   <form @submit.prevent="save" class="form">
-    <label>
-      检查间隔（分钟）
-      <input type="number" min="1" max="60" step="any" required v-model.number="intervalMinutes" />
-    </label>
+    <fieldset>
+      <legend class="mb-2">检查间隔（分钟）</legend>
+      <div class="grid grid-cols-3 gap-3">
+        <label
+          v-for="item in intervals"
+          :key="item.field"
+          :class="{ 'opacity-50': item.field === 'quota_interval' && !config.quota }"
+        >
+          <small>{{ item.name }}</small>
+          <input
+            type="number"
+            :min="item.min"
+            max="60"
+            step="any"
+            required
+            :disabled="item.field === 'quota_interval' && !config.quota"
+            v-model.number="periods[item.field]"
+          />
+        </label>
+      </div>
+      <small class="block mt-2">可填 1 至 60 分钟，NextReset 最短 5 分钟。手动刷新也会使用缓存。</small>
+    </fieldset>
     <label
       >帖子分析方式<select v-model="config.provider">
         <option value="codex">本机 Codex CLI</option>

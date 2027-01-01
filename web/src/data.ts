@@ -34,7 +34,10 @@ export type Event = {
 // API 列表通常只提供标识符，CLI 还会标出默认模型。
 export type ModelOption = { id: string; is_default?: boolean }
 export type Settings = {
-  interval: number
+  // 传输和存储使用整秒，设置表单仅负责分钟换算。
+  feed_interval: number
+  history_interval: number
+  quota_interval: number
   provider: 'codex' | 'api' | 'off'
   codex_model: string
   base_url: string
@@ -58,12 +61,24 @@ export type Dashboard = {
   refreshing: boolean
   analyzing: boolean
   checked: number | null
-  health: Record<string, { ok?: number; data_at?: number; error?: string; stale?: boolean }>
+  health: Record<
+    string,
+    {
+      ok?: number
+      data_at?: number
+      error?: string
+      stale?: boolean
+      busy?: boolean
+      next_at?: number
+      retry_at?: number
+    }
+  >
 }
 export const clock = () => Math.floor(Date.now() / 1000)
 export const local = (at: number) => new Date((at + 8 * 3600) * 1000).toISOString()
 export const day = (at: number) => local(at).slice(0, 10)
 export const hour = (at: number) => local(at).slice(11, 16)
+export const timeOfDay = (at: number) => local(Math.ceil(at)).slice(11, 19)
 export const stamp = (at: number) => day(at).slice(5).replace('-', '/') + ' ' + hour(at)
 export function elapsed(seconds: number) {
   if (seconds < 60) return '刚刚'

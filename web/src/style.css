@@ -642,7 +642,7 @@ aside {
 .source a {
   gap: 5px;
 }
-.source > span:last-child {
+.source > span:last-child:not(.warn) {
   color: #dcdcea;
 }
 .history h2 {

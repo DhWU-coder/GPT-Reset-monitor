@@ -30,6 +30,7 @@ import {
   labels,
   request,
   stamp,
+  timeOfDay,
   type Dashboard,
   type Post,
 } from './data'
@@ -38,6 +39,7 @@ const data = ref<Dashboard>()
 const now = ref(clock())
 const offline = ref(false)
 const busy = ref(false)
+const cachedUntil = ref(0)
 const tab = ref('overview')
 const signals = ref(true)
 const limit = ref(6)
@@ -54,7 +56,8 @@ const filtered = computed(
 )
 const stale = computed(() => {
   const h = data.value?.health.feed
-  return h?.error || h?.stale || (h?.data_at && h.data_at < now.value - 1800)
+  const threshold = Math.max(1800, (data.value?.settings.feed_interval ?? 60) + 300)
+  return h?.error || h?.stale || (h?.data_at && h.data_at < now.value - threshold)
 })
 const forecast = computed(() => {
   if (nextTime.value)
@@ -77,11 +80,15 @@ const meanGap = computed(() => {
   if (recent.length < 2) return ''
   return ((recent[0].at - recent[recent.length - 1].at) / (recent.length - 1) / 86400).toFixed(1)
 })
-const checked = computed(() =>
-  data.value?.checked
-    ? hour(data.value.checked) + ':' + String(data.value.checked % 60).padStart(2, '0')
-    : '同步中',
-)
+// 显示真实截止时间。命中缓存不会推进上次检查时间。
+function sourceStatus(name: string) {
+  const state = data.value?.health[name]
+  if (!state?.next_at || state.busy) return '检查中'
+  if (state.next_at <= now.value) return '等待更新'
+  const label = state.error ? '重试' : '下次检查'
+  const at = Math.ceil(state.next_at)
+  return label + ' ' + (day(at) === day(now.value) ? timeOfDay(at) : stamp(at))
+}
 let timer: number
 let nextCheck = 0
 // 仅更新界面数据，不用页面轮询触发采集和计费。
@@ -106,7 +113,8 @@ async function update() {
 }
 async function refresh() {
   try {
-    await request('refresh', {})
+    const result = await request<{ started: string[] }>('refresh', {})
+    cachedUntil.value = result.started.length ? 0 : clock() + 3
     await update()
   } catch {
     offline.value = true
@@ -174,13 +182,16 @@ onUnmounted(() => clearInterval(timer))
     <section class="toolbar">
       <h1>{{ tab === 'overview' ? 'Codex 额度监控' : '重置历史' }}</h1>
       <div class="actions">
-        <small class="checked">上次检查 {{ checked }}</small>
+        <small class="checked">{{ data.checked ? '上次检查 ' + timeOfDay(data.checked) : '同步中' }}</small>
         <button class="btn" @click="refresh" :disabled="data.refreshing" aria-label="刷新">
           <RefreshCw :class="{ spin: data.refreshing }" /><span>刷新</span>
         </button>
         <button class="btn primary" @click="open('import')"><Link2 />分析帖子</button>
       </div>
     </section>
+    <div v-if="now < cachedUntil" role="status" class="mb-4 text-sm text-violet-300">
+      尚未到下一次检查时间，已显示缓存数据。
+    </div>
     <div
       class="notice"
       v-if="
@@ -286,14 +297,21 @@ onUnmounted(() => clearInterval(timer))
             <a href="https://codex-reset.com/" target="_blank" rel="noopener noreferrer"
               >Tibo 时间线 <ArrowUpRight
             /></a>
-            <span>{{ stale ? '延迟' : data.health.feed?.ok ? '已同步' : '等待同步' }}</span>
+            <span :class="{ warn: stale }">{{ sourceStatus('feed') }}</span>
           </div>
           <div class="source">
             <a href="https://nextreset.org/developers/" target="_blank" rel="noopener noreferrer"
               >NextReset <ArrowUpRight
             /></a>
-            <span>{{
-              data.health.history?.error ? '更新失败' : data.health.history?.ok ? '已同步' : '等待同步'
+            <span :class="{ warn: data.health.history?.error }">{{ sourceStatus('history') }}</span>
+          </div>
+          <div v-if="data.settings.x_enabled" class="source">
+            <span>X API</span><span :class="{ warn: data.health.x?.error }">{{ sourceStatus('x') }}</span>
+          </div>
+          <div class="source">
+            <span>个人额度</span>
+            <span :class="{ warn: data.settings.quota && data.health.quota?.error }">{{
+              data.settings.quota ? sourceStatus('quota') : '已关闭'
             }}</span>
           </div>
           <div class="source">
@@ -314,11 +332,7 @@ onUnmounted(() => clearInterval(timer))
         <h2>{{ modal === 'settings' ? '监控设置' : '分析帖子' }}</h2>
         <button aria-label="关闭" @click="close"><X /></button>
       </div>
-      <Preferences
-        v-if="modal === 'settings'"
-        :data="data"
-        @saved="saved"
-      />
+      <Preferences v-if="modal === 'settings'" :data="data" @saved="saved" />
       <template v-else>
         <form class="form" @submit.prevent="submit">
           <label

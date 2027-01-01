@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Literal
 from urllib.parse import urlsplit
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator
 
 
 def home() -> Path:
@@ -53,7 +53,12 @@ class Settings(ApiConnection):
     """空密钥表示沿用已有值，接口从不回显明文。"""
 
     base_url: str = "https://api.openai.com/v1"
-    interval: int = Field(default=120, ge=60, le=3600)
+    # 接口仍使用整秒，旧页面提交的 interval 仅控制 Tibo 时间线。
+    feed_interval: int = Field(
+        default=60, ge=60, le=3600, validation_alias=AliasChoices("feed_interval", "interval")
+    )
+    history_interval: int = Field(default=600, ge=300, le=3600)
+    quota_interval: int = Field(default=300, ge=60, le=3600)
     provider: Literal["codex", "api", "off"] = "codex"
     codex_model: str = Field(default="", max_length=100, pattern=r"^[\w./:-]*$")
     api_model: str = Field(default="gpt-5-mini", min_length=1, max_length=100)
@@ -85,6 +90,13 @@ class Store:
             );
             CREATE INDEX IF NOT EXISTS recent ON posts(at DESC);
         """)
+        # 旧默认值升级为新的三个周期。保留自定义周期，不自动加快已启用的付费查询。
+        saved = self.get("settings", {})
+        if "interval" in saved:
+            old = saved.pop("interval")
+            if old != 120 or saved.get("x_enabled"):
+                saved.setdefault("feed_interval", old)
+            self.put("settings", Settings.model_validate(saved).model_dump())
 
     def get(self, name, default=None):
         row = self.db.execute("SELECT value FROM state WHERE name=?", (name,)).fetchone()
