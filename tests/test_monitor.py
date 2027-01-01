@@ -4,7 +4,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import httpx
 
@@ -103,6 +103,55 @@ class Logic(unittest.TestCase):
 
 
 class Remote(unittest.IsolatedAsyncioTestCase):
+    async def test_codex_models(self):
+        # 模拟两页结果，确认模型名、默认标记、重复项和隐藏模型的处理。
+        send = AsyncMock(
+            side_effect=[
+                {
+                    "data": [
+                        {"id": "first", "model": "cli-first", "isDefault": True},
+                        {"id": "hidden", "hidden": True},
+                    ],
+                    "nextCursor": "more",
+                },
+                {"data": [{"id": "other"}, {"id": "other"}], "nextCursor": None},
+            ]
+        )
+        with patch.object(intelligence, "_codex_rpc") as rpc:
+            rpc.return_value.__aenter__.return_value = send
+            self.assertEqual(
+                await intelligence.codex_models(),
+                [
+                    {"id": "cli-first", "is_default": True},
+                    {"id": "other", "is_default": False},
+                ],
+            )
+        first, second = [call.args[0] for call in send.await_args_list]
+        self.assertEqual(first["method"], "model/list")
+        self.assertFalse(first["params"]["includeHidden"])
+        self.assertNotIn("cursor", first["params"])
+        self.assertEqual(second["params"]["cursor"], "more")
+
+    async def test_custom_model_without_cli(self):
+        # CLI 不可用仍可保存自定义值，保存空字符串恢复默认。
+        with tempfile.TemporaryDirectory() as folder, patch.object(Monitor, "refresh"):
+            app = application(Path(folder))
+            async with (
+                app.router.lifespan_context(app),
+                httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1"
+                ) as client,
+            ):
+                with patch.object(intelligence, "codex_models", side_effect=FileNotFoundError()):
+                    self.assertEqual((await client.get("/api/codex/models")).status_code, 503)
+                for name in ("private/example-v2", ""):
+                    response = await client.post(
+                        "/api/settings", headers={"X-Reset-Monitor": "1"}, json={"codex_model": name}
+                    )
+                    self.assertEqual(response.status_code, 200)
+                    saved = (await client.get("/api/dashboard")).json()["settings"]
+                    self.assertEqual(saved["codex_model"], name)
+
     async def test_sources(self):
         def serve(request):
             if request.url.host == "codex-reset.com":

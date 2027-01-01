@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { reactive, ref } from 'vue'
+import CodexModelPicker from './CodexModelPicker.vue'
 import { request, stamp, type Dashboard } from './data'
 
 const props = defineProps<{ data: Dashboard }>()
@@ -44,9 +45,7 @@ async function save() {
         <option value="off">关闭模型分析</option>
       </select></label
     >
-    <label v-if="config.provider === 'codex'"
-      >Codex 模型<input placeholder="使用 CLI 默认模型" v-model="config.codex_model"
-    /></label>
+    <CodexModelPicker v-if="config.provider === 'codex'" v-model="config.codex_model" />
     <template v-if="config.provider === 'api'">
       <label>API 地址<input type="url" required v-model="config.base_url" /></label>
       <label>模型<input required v-model="config.api_model" /></label>

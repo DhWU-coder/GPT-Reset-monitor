@@ -10,7 +10,7 @@ from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from . import sources
+from . import intelligence, sources
 from .service import Monitor, describe
 from .storage import Settings, Store, home
 
@@ -62,6 +62,14 @@ def application(folder: Path | None = None):
     @app.get("/api/dashboard")
     async def dashboard():
         return monitor.snapshot()
+
+    @app.get("/api/codex/models")
+    async def models():
+        # 仅打开设置时按需查询，列表不可用也不影响手动填写和保存。
+        try:
+            return await intelligence.codex_models()
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError) as exc:
+            raise HTTPException(503, "模型列表暂不可用，可直接输入模型名") from exc
 
     @app.post("/api/refresh")
     async def refresh():

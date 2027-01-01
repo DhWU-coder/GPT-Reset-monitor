@@ -34,6 +34,7 @@ codex-reset-monitor restart --port 8877
 - 默认每 120 秒检查一次，可在设置中改为 60 至 3600 秒。采集端合并 [Codex Reset 时间线](https://codex-reset.com/api/feed) 的主帖、回复、上下文，通过 [X oEmbed](https://publish.x.com/) 核对原帖。长帖的嵌入版本可能被截断，前缀匹配时保留时间线中的较长版本。公众来源有延迟和漏报风险。
 - [NextReset 开放数据](https://nextreset.org/developers/) 提供历史事件和补充证据。日历按公告或确认时间标记，重置卡单独统计。未被历史源收录的新公告可能来自模型判断。历史间隔仅供参考。
 - 「分析帖子」支持粘贴 Tibo 的单帖链接，例如 [新年重置公告](https://x.com/thsottiaux/status/2138805081932001443)。只请求固定的 X 接口，并核对作者。已分析过的相同内容复用结果。
+- 选择「本机 Codex CLI」后，点击「Codex 模型」可查看当前账号的可选模型。输入文字可以筛选，也可以直接保存列表外的模型名。清空或选择「使用 CLI 默认模型」会跟随 CLI 的默认值。模型列表读取失败时仍可手动输入。
 - 如需直接获取作者时间线，可以在设置中单独开启 [X API](https://docs.x.com/x-api/users/get-posts) 并填写 Bearer Token。该渠道默认关闭，开启后按 [X 官方规则](https://docs.x.com/x-api/getting-started/pricing) 计费。首轮取最近 10 条，后续用 since_id 增量读取，保留回复和引用。
 - 首次从合并时间线取最新 12 条分析，另补近期事件证据。此后只对新帖、补全的正文和失败任务调用模型。最近 150 条在面板显示。模型失败时数据保留并逐步延长重试间隔。首次同步和手动导入不弹通知，近期新增、核验成功且模型判定与重置有关的帖子会触发 macOS 系统通知。实际显示取决于系统的通知权限和专注模式。
 - 模型只接收公开帖子及相关上下文。Codex CLI 模式使用只读临时会话，会消耗登录账号的额度。API 模式要求支持 [Responses API 结构化输出](https://developers.openai.com/api/docs/guides/structured-outputs)，填写包含版本路径的 API 地址、密钥和模型名。更换 API 地址需重新输入密钥。可选密钥以明文保存在仅当前用户可读写的本地数据库中，请勿分享数据目录或对外转发服务端口。

@@ -5,6 +5,7 @@ import json
 import os
 import signal
 import tempfile
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal
@@ -177,8 +178,9 @@ async def analyze(client, settings: Settings, targets, context):
     return parse(raw, targets)
 
 
-async def quota():
-    """只启动本地 stdio 服务，不创建会话，不直接接触登录令牌。"""
+@asynccontextmanager
+async def _codex_rpc(error_message: str, timeout: int = 15):
+    """复用本机只读查询的初始化和清理流程，不创建对话或读取登录令牌。"""
     proc = await asyncio.create_subprocess_exec(
         "codex",
         "app-server",
@@ -199,12 +201,12 @@ async def quota():
             reply = json.loads(line)
             if reply.get("id") == msg["id"]:
                 if "error" in reply:
-                    raise RuntimeError("额度读取失败，请确认 Codex 已用 ChatGPT 登录")
+                    raise RuntimeError(error_message)
                 return reply["result"]
         raise RuntimeError("本机 Codex 服务无响应")
 
     try:
-        async with asyncio.timeout(15):
+        async with asyncio.timeout(timeout):
             await send(
                 {
                     "method": "initialize",
@@ -219,22 +221,48 @@ async def quota():
                 }
             )
             await send({"method": "initialized"})
-            data = await send({"method": "account/rateLimits/read", "id": 2})
-            limits = (data.get("rateLimitsByLimitId") or {}).get("codex") or data.get("rateLimits") or {}
-            windows = [
-                {
-                    "minutes": w.get("windowDurationMins"),
-                    "used": w["usedPercent"],
-                    "at": w.get("resetsAt"),
-                }
-                for key in ("primary", "secondary")
-                if (w := limits.get(key))
-            ]
-            if not windows:
-                raise RuntimeError("当前账号未返回额度窗口")
-            return {
-                "windows": windows,
-                "credits": (data.get("rateLimitResetCredits") or {}).get("availableCount"),
-            }
+            yield send
     finally:
         await terminate(proc)
+
+
+async def codex_models():
+    """按当前账号分页读取 CLI 可选模型，只向前端提供模型名和默认标记。"""
+    models = {}
+    cursors = set()
+    async with _codex_rpc("无法读取 Codex 模型列表", timeout=8) as send:
+        params = {"includeHidden": False, "limit": 100}
+        while True:
+            page = await send({"method": "model/list", "id": 2 + len(cursors), "params": params})
+            for item in page["data"]:
+                name = item.get("model") or item.get("id")
+                if isinstance(name, str) and name and not item.get("hidden"):
+                    models[name] = {"id": name, "is_default": bool(item.get("isDefault"))}
+            cursor = page.get("nextCursor")
+            if not cursor or cursor in cursors:
+                break
+            cursors.add(cursor)
+            params = {**params, "cursor": cursor}
+    return list(models.values())
+
+
+async def quota():
+    """额度读取与模型列表查询独立，任意一方失败不影响另一方。"""
+    async with _codex_rpc("额度读取失败，请确认 Codex 已用 ChatGPT 登录") as send:
+        data = await send({"method": "account/rateLimits/read", "id": 2})
+    limits = (data.get("rateLimitsByLimitId") or {}).get("codex") or data.get("rateLimits") or {}
+    windows = [
+        {
+            "minutes": w.get("windowDurationMins"),
+            "used": w["usedPercent"],
+            "at": w.get("resetsAt"),
+        }
+        for key in ("primary", "secondary")
+        if (w := limits.get(key))
+    ]
+    if not windows:
+        raise RuntimeError("当前账号未返回额度窗口")
+    return {
+        "windows": windows,
+        "credits": (data.get("rateLimitResetCredits") or {}).get("availableCount"),
+    }
