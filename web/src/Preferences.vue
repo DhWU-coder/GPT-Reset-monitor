@@ -5,7 +5,9 @@ import { request, stamp, type Dashboard, type ModelOption } from './data'
 
 const props = defineProps<{ data: Dashboard }>()
 const emit = defineEmits<{ saved: [] }>()
-const { has_api_key, has_x_token, ...initial } = props.data.settings
+const { has_api_key, has_x_token, interval, ...initial } = props.data.settings
+// 分钟显示到小数点后两位，再换算并四舍五入到整秒，能保留所有已有的秒数。
+const intervalMinutes = ref(Number((interval / 60).toFixed(2)))
 const config = reactive({ ...initial, api_key: '', x_token: '' })
 const error = ref('')
 const saving = ref(false)
@@ -43,7 +45,10 @@ const names: Record<string, string> = {
 async function save() {
   saving.value = true
   try {
-    await request('settings?clear_api=' + clearApi.value + '&clear_x=' + clearX.value, config)
+    await request('settings?clear_api=' + clearApi.value + '&clear_x=' + clearX.value, {
+      ...config,
+      interval: Math.round(intervalMinutes.value * 60),
+    })
     emit('saved')
   } catch (e) {
     error.value = (e as Error).message
@@ -54,9 +59,10 @@ async function save() {
 </script>
 <template>
   <form @submit.prevent="save" class="form">
-    <label
-      >检查间隔（秒）<input type="number" min="60" max="3600" required v-model.number="config.interval"
-    /></label>
+    <label>
+      检查间隔（分钟）
+      <input type="number" min="1" max="60" step="any" required v-model.number="intervalMinutes" />
+    </label>
     <label
       >帖子分析方式<select v-model="config.provider">
         <option value="codex">本机 Codex CLI</option>
