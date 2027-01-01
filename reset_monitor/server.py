@@ -92,8 +92,8 @@ def application(folder: Path | None = None):
     async def configure(config: Settings, clear_api: bool = False, clear_x: bool = False):
         store = monitor.store
         old = store.settings
-        # 旧页面或客户端未提交的周期保留原值。
-        for key in ("feed_interval", "history_interval", "quota_interval"):
+        # 旧页面或客户端未提交的检查周期和保留天数沿用原值。
+        for key in ("feed_interval", "history_interval", "quota_interval", "retention_days"):
             if key not in config.model_fields_set:
                 setattr(config, key, getattr(old, key))
         if not clear_api:

@@ -11,6 +11,12 @@ from urllib.parse import urlsplit
 
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator
 
+LOG_FILE = "monitor.log"
+LOG_BACKUPS = 3
+POST_LIMIT = 150
+# 仅为已核验的重置及重置卡建立部分索引，保留期很长时也无需逐帖扫描。
+RESET_FILTER = "verified=1 AND json_extract(analysis, '$.kind') IN ('completed','banked')"
+
 
 def home() -> Path:
     path = Path(os.environ.get("RESET_MONITOR_HOME", "~/.codex-reset-monitor")).expanduser().resolve()
@@ -59,6 +65,8 @@ class Settings(ApiConnection):
     )
     history_interval: int = Field(default=600, ge=300, le=3600)
     quota_interval: int = Field(default=300, ge=60, le=3600)
+    # 按发帖时间计算保留期，0 表示永久保留。
+    retention_days: int = Field(default=30, ge=0, strict=True)
     provider: Literal["codex", "api", "off"] = "codex"
     codex_model: str = Field(default="", max_length=100, pattern=r"^[\w./:-]*$")
     api_model: str = Field(default="gpt-5-mini", min_length=1, max_length=100)
@@ -77,6 +85,7 @@ class Settings(ApiConnection):
 
 class Store:
     def __init__(self, path: Path):
+        self.path = Path(path)
         self.db = sqlite3.connect(path)
         self.db.row_factory = sqlite3.Row
         self.db.executescript("""
@@ -90,6 +99,9 @@ class Store:
             );
             CREATE INDEX IF NOT EXISTS recent ON posts(at DESC);
         """)
+        self.db.execute(
+            f"CREATE INDEX IF NOT EXISTS resets ON posts(at DESC,id DESC) WHERE {RESET_FILTER}"
+        )
         # 旧默认值升级为新的三个周期。保留自定义周期，不自动加快已启用的付费查询。
         saved = self.get("settings", {})
         if "interval" in saved:
@@ -104,11 +116,56 @@ class Store:
 
     def put(self, name, value):
         with self.db:
-            self.db.execute("INSERT OR REPLACE INTO state VALUES (?, ?)", (name, json.dumps(value)))
+            self._write(name, value)
+
+    def _write(self, name, value):
+        # 由调用方提交事务，允许归档和删除帖子一起成功或回滚。
+        self.db.execute("INSERT OR REPLACE INTO state VALUES (?, ?)", (name, json.dumps(value)))
 
     @property
     def settings(self):
         return Settings.model_validate(self.get("settings", {}))
+
+    def stats(self):
+        """统计完整帖子数和当前文件大小，包括 SQLite 辅助文件和轮转日志。"""
+
+        def size(path):
+            try:
+                return path.stat().st_size
+            except FileNotFoundError:
+                return 0
+
+        logs = [LOG_FILE, *(f"{LOG_FILE}.{i}" for i in range(1, LOG_BACKUPS + 1))]
+        return {
+            "post_count": self.db.execute("SELECT count(*) FROM posts").fetchone()[0],
+            "database_bytes": sum(size(Path(f"{self.path}{suffix}")) for suffix in ("", "-wal", "-shm")),
+            "log_bytes": sum(size(self.path.parent / name) for name in logs),
+            "last_cleanup": self.get("last_cleanup"),
+        }
+
+    def prune(self, clock, cutoff, archive):
+        # 记录清理过的时间范围，调长保留期后也不重复下载和分析已删除的旧帖。
+        with self.db:
+            self._write("archived_resets", archive)
+            removed = self.db.execute("DELETE FROM posts WHERE at < ?", (cutoff,)).rowcount
+            if removed:
+                self._write("pruned_before", max(cutoff, self.get("pruned_before", 0)))
+            self._write("last_cleanup", clock)
+        return removed
+
+    def reclaim_space(self, clock):
+        # 小块空闲页优先留给 SQLite 复用。有明显碎片时最多每周整理一次。
+        free = self.db.execute("PRAGMA freelist_count").fetchone()[0]
+        pages = self.db.execute("PRAGMA page_count").fetchone()[0]
+        page_size = self.db.execute("PRAGMA page_size").fetchone()[0]
+        if (
+            free * page_size >= 1024 * 1024
+            and free * 4 >= pages
+            and clock - self.get("last_vacuum", 0) >= 7 * 86400
+        ):
+            self.db.execute("VACUUM")
+            self.put("last_vacuum", clock)
+        self.db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
 
     def insert(self, post: dict, notify=False):
         # 先落库再请求模型。多个采集渠道发现同一帖子只建立一条任务。
@@ -164,7 +221,20 @@ class Store:
                 {"parent": None, "verified": False, **post, "notify": notify},
             )
 
-    def posts(self, where="1", args=(), limit=150):
+    def reset_candidates(self, before=None):
+        # 只取统计所需的字段，按与帖子列表相同的顺序衔接，避免同一秒发帖造成遗漏。
+        query = f"SELECT id,at,json_extract(analysis, '$.kind') AS kind FROM posts WHERE {RESET_FILTER}"
+        args = ()
+        if before:
+            query += " AND (at,id) < (?,?)"
+            args = (before["at"], before["id"])
+        rows = self.db.execute(query + " ORDER BY at DESC,id DESC", args)
+        return [
+            {"id": row["id"], "at": row["at"], "verified": True, "analysis": {"kind": row["kind"]}}
+            for row in rows
+        ]
+
+    def posts(self, where="1", args=(), limit=POST_LIMIT):
         # 条件由服务内部固定查询提供，动态参数一律绑定。
         rows = self.db.execute(
             f"SELECT * FROM posts WHERE {where} ORDER BY at DESC,id DESC LIMIT ?", (*args, limit)

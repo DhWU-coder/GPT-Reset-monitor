@@ -38,6 +38,8 @@ export type Settings = {
   feed_interval: number
   history_interval: number
   quota_interval: number
+  // 保留期的单位为天，0 表示永久保留。
+  retention_days: number
   provider: 'codex' | 'api' | 'off'
   codex_model: string
   base_url: string
@@ -58,6 +60,12 @@ export type Dashboard = {
   } | null
   posts: Post[]
   settings: Settings
+  storage: {
+    post_count: number
+    database_bytes: number
+    log_bytes: number
+    last_cleanup: number | null
+  }
   refreshing: boolean
   analyzing: boolean
   checked: number | null

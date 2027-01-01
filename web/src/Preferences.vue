@@ -52,6 +52,13 @@ const names: Record<string, string> = {
   x: 'X API',
   notify: '系统通知',
 }
+// 占用按实际文件字节数换算，包含数据库辅助文件和日志备份。
+function fileSize(bytes: number) {
+  if (bytes < 1024) return bytes + ' B'
+  if (bytes < 1024 ** 2) return (bytes / 1024).toFixed(1) + ' KB'
+  return (bytes / 1024 ** 2).toFixed(1) + ' MB'
+}
+
 // 密钥仅在用户更换时传输，从不把已保存的明文带回浏览器。
 async function save() {
   saving.value = true
@@ -144,6 +151,40 @@ async function save() {
         }}</span>
       </div>
     </details>
+    <section class="storage">
+      <label class="grid grid-cols-[1fr_7rem] items-center gap-2">
+        历史帖子保留天数
+        <input
+          type="number"
+          min="0"
+          step="1"
+          required
+          v-model.number="config.retention_days"
+          aria-describedby="retention-help"
+        />
+      </label>
+      <small id="retention-help" class="block mt-2">
+        填 0 永久保留。每天北京时间 03:00 按发帖时间清理过期帖子和分析结果，重置历史和统计不受影响。
+      </small>
+      <dl class="grid grid-cols-2 gap-x-6 gap-y-2 mt-3">
+        <div>
+          <dt>历史帖子</dt>
+          <dd>{{ data.storage.post_count }} 条</dd>
+        </div>
+        <div>
+          <dt>数据库</dt>
+          <dd>{{ fileSize(data.storage.database_bytes) }}</dd>
+        </div>
+        <div>
+          <dt>日志文件</dt>
+          <dd>{{ fileSize(data.storage.log_bytes) }}</dd>
+        </div>
+        <div>
+          <dt>上次清理</dt>
+          <dd>{{ data.storage.last_cleanup ? stamp(data.storage.last_cleanup) : '暂无' }}</dd>
+        </div>
+      </dl>
+    </section>
     <p v-if="error" class="warn">{{ error }}</p>
     <button class="btn primary w-full" :disabled="saving">保存设置</button>
   </form>

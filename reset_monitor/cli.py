@@ -4,15 +4,33 @@ import argparse
 import fcntl
 import http.client
 import json
+import logging
 import os
 import signal
 import socket
 import subprocess
 import sys
 import time
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
-from .storage import home
+from .storage import LOG_BACKUPS, LOG_FILE, home
+
+
+def configure_logging(folder):
+    # 由服务进程独占日志文件，运行中达到约 2 MB 时自动轮转。
+    handler = RotatingFileHandler(
+        folder / LOG_FILE, maxBytes=2_000_000, backupCount=LOG_BACKUPS, encoding="utf-8"
+    )
+    logging.basicConfig(
+        handlers=[handler],
+        level=logging.WARNING,
+        force=True,
+        format="%(asctime)s %(levelname)s %(name)s %(message)s",
+    )
+    # 保留服务启停和清理记录，避免逐条记录网络请求及调度细节。
+    logging.getLogger("reset_monitor").setLevel(logging.INFO)
+    logging.captureWarnings(True)
 
 
 def probe(port):
@@ -46,7 +64,7 @@ def active(folder):
     except (OSError, ValueError):
         raise SystemExit("服务正在初始化，请稍后重试。")
     if probe(port) != pid:
-        raise SystemExit(f"服务未响应，未发送信号。请查看 {folder / 'monitor.log'}")
+        raise SystemExit(f"服务未响应，未发送信号。请查看 {folder / LOG_FILE}")
     return pid, port
 
 
@@ -64,6 +82,8 @@ def serve(folder, port):
                 host="127.0.0.1",
                 port=port,
                 access_log=False,
+                log_config=None,
+                log_level="info",
                 timeout_graceful_shutdown=5,
                 proxy_headers=False,
             )
@@ -80,19 +100,16 @@ def start(folder, port):
             sock.bind(("127.0.0.1", port))
         except OSError as exc:
             raise SystemExit(f"端口 {port} 不可用，请使用 start --port 指定其他端口。") from exc
-    log = folder / "monitor.log"
-    if log.exists() and log.stat().st_size > 2_000_000:
-        log.replace(folder / "monitor.log.1")
-    with log.open("ab") as output:
-        proc = subprocess.Popen(
-            [sys.executable, "-m", "reset_monitor.cli", "_serve", "--port", str(port)],
-            cwd=folder,
-            start_new_session=True,
-            stdin=subprocess.DEVNULL,
-            stdout=output,
-            stderr=output,
-            env={**os.environ, "RESET_MONITOR_HOME": str(folder)},
-        )
+    # 不让标准输出和错误输出长期持有轮转前的文件描述符。
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "reset_monitor.cli", "_serve", "--port", str(port)],
+        cwd=folder,
+        start_new_session=True,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        env={**os.environ, "RESET_MONITOR_HOME": str(folder)},
+    )
     for _ in range(100):
         if proc.poll() is not None:
             break
@@ -103,7 +120,7 @@ def start(folder, port):
         time.sleep(0.1)
     if proc.poll() is None:
         proc.terminate()
-    raise SystemExit(f"启动失败，请查看 {log}")
+    raise SystemExit(f"启动失败，请查看 {folder / LOG_FILE}")
 
 
 def main():
@@ -126,14 +143,19 @@ def main():
     if not 1 <= port <= 65535:
         parser.error("端口范围为 1 至 65535")
     if args.action == "_serve":
-        return serve(folder, port)
+        configure_logging(folder)
+        try:
+            return serve(folder, port)
+        except Exception:
+            logging.getLogger(__name__).exception("后台服务异常退出")
+            raise
     with (folder / "command.lock").open("a") as file:
         fcntl.flock(file, fcntl.LOCK_EX)
         service = active(folder)
         if args.action == "status" or args.action == "start" and service:
             if service:
                 print(f"运行中  http://127.0.0.1:{service[1]}  PID {service[0]}")
-                print(f"日志  {folder / 'monitor.log'}")
+                print(f"日志  {folder / LOG_FILE}")
             else:
                 print("服务未运行")
             return

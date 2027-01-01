@@ -710,6 +710,24 @@ dialog::backdrop {
 .form small {
   line-height: 1.7;
 }
+/* 在窄屏上让占用值换到标签下方，避免挤压时间。 */
+.storage {
+  border-top: 1px solid var(--border);
+  padding-top: 16px;
+}
+.form .storage input[type='number'] {
+  margin-top: 0;
+}
+.storage dl > div {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  column-gap: 8px;
+  font-size: 13px;
+}
+.storage dt {
+  color: var(--muted);
+}
 .toggle {
   display: flex;
   justify-content: space-between;

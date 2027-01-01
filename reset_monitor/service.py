@@ -3,17 +3,20 @@
 import asyncio
 import logging
 import math
+import sqlite3
 import sys
 import time
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
+from zoneinfo import ZoneInfo
 
 import httpx
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 
 from . import intelligence, polling, sources
-from .storage import Store, now
+from .storage import POST_LIMIT, Store, now
 
 LOG = logging.getLogger(__name__)
+BEIJING = ZoneInfo("Asia/Shanghai")
 LABELS = {
     "hint": "重置暗示",
     "announced": "重置预告",
@@ -48,11 +51,22 @@ async def notify(title, message):
         raise RuntimeError("通知失败")
 
 
-def overview(events, posts, clock):
+def overview(events, posts, clock, archived=()):
     """只统计确认记录。预告倒计时结束时等待新证据，不自动晋级。"""
     history = [row for row in events if row["state"] == "confirmed" and row["at"]]
     seen = {row["post_id"] for row in history if row["post_id"]}
     latest = max((row["at"] for row in history if row["kind"] == "completed"), default=0)
+
+    def distinct(ident, kind, at):
+        # 历史源后续补录时，同一原帖或半小时内的同类记录以历史源为准。
+        return ident not in seen and not any(
+            event["kind"] == kind and abs(event["at"] - at) < 1800 for event in history
+        )
+
+    for event in archived:
+        if distinct(event["post_id"], event["kind"], event["at"]):
+            history.append(event)
+            seen.add(event["post_id"])
     signals = []
     for row in events:
         if row["state"] == "announced" and row["kind"] == "completed" and row["published"]:
@@ -72,12 +86,7 @@ def overview(events, posts, clock):
             continue
         if ai["kind"] in ("completed", "banked"):
             # 已收录的历史以核对后的事件为准，防止重复算入同一轮的多条回复。
-            if (
-                row["verified"]
-                and row["id"] not in seen
-                and row["at"] > latest
-                and not any(e["kind"] == ai["kind"] and abs(e["at"] - row["at"]) < 1800 for e in history)
-            ):
+            if row["verified"] and row["at"] > latest and distinct(row["id"], ai["kind"], row["at"]):
                 history.append(
                     {
                         "id": row["id"],
@@ -148,8 +157,54 @@ class Monitor:
             )
 
     async def start(self):
+        # 清理协程与采集任务共用事件循环，避免从调度线程访问 SQLite 连接。
+        self.scheduler.add_job(
+            self.cleanup,
+            "cron",
+            hour=3,
+            minute=0,
+            timezone=BEIJING,
+            id="cleanup",
+            coalesce=True,
+            misfire_grace_time=None,
+        )
         self.scheduler.start()
+        await self.cleanup()
         self.refresh()
+
+    async def cleanup(self):
+        try:
+            days = self.store.settings.retention_days
+            clock = now()
+            # 北京时间 03:00 划分清理周期，错过任务时启动补跑，同一周期重启不重复清理。
+            slot = datetime.fromtimestamp(clock, BEIJING).replace(hour=3, minute=0, second=0)
+            if slot.timestamp() > clock:
+                slot -= timedelta(days=1)
+            if not days or self.store.get("last_cleanup", 0) >= slot.timestamp():
+                return
+            cutoff = max(0, clock - days * 86400)
+            archive = self.store.get("archived_resets", [])
+            if self.store.posts("at < ?", (cutoff,), 1):
+                # 只归档已核验的重置事件，不能受面板最近 150 条的限制，也不保留正文和分析详情。
+                candidates = self.store.reset_candidates()
+                data = overview(self.store.get("events", []), candidates, clock, archive)
+                saved = {event["id"] for event in archive}
+                archive.extend(
+                    e
+                    for e in data["history"]
+                    if e.get("inferred") and e["at"] < cutoff and e["id"] not in saved
+                )
+            removed = self.store.prune(clock, cutoff, archive)
+            if removed:
+                LOG.info("清理了 %d 条过期帖子", removed)
+            self.store.reclaim_space(clock)
+        except sqlite3.Error:
+            LOG.exception("历史帖子清理或空间回收失败")
+
+    def automatic_since(self):
+        # 手动导入仍可指定旧帖。自动采集跳过过期内容和已清理的时间段。
+        days = self.store.settings.retention_days
+        return max(self.store.get("pruned_before", 0), now() - days * 86400 if days else 0)
 
     async def close(self):
         self.closing = True
@@ -261,7 +316,8 @@ class Monitor:
 
     def save_posts(self, rows, previous):
         # 首次只分析最近的 12 条，历史从事件源回填，避免无上限调用。
-        selected = sorted(rows, key=lambda p: p["at"], reverse=True)
+        since = self.automatic_since()
+        selected = sorted((p for p in rows if p["at"] >= since), key=lambda p: p["at"], reverse=True)
         if not previous:
             selected = selected[:12]
         for row in selected:
@@ -309,7 +365,11 @@ class Monitor:
         if self.health.get("oembed", {}).get("retry_at", 0) > now():
             return
         # 若时间线出现缺口，补查另一来源中近期的原帖。
-        candidates = {r["id"] for r in self.store.posts("verified=0 AND checked<?", (now() - 1800,), 12)}
+        since = self.automatic_since()
+        candidates = {
+            r["id"]
+            for r in self.store.posts("verified=0 AND checked<? AND at>=?", (now() - 1800, since), 12)
+        }
         missing = {k: v for k, v in self.store.get("missing_posts", {}).items() if v > now()}
         for event in self.store.get("events", [])[:5]:
             ident = event["post_id"]
@@ -317,6 +377,7 @@ class Monitor:
                 ident
                 and ident not in missing
                 and (event["at"] or event["published"] or 0) > now() - 86400
+                and sources.post_time(ident) >= since
                 and not self.store.posts("id=?", (ident,))
             ):
                 candidates.add(ident)
@@ -327,7 +388,9 @@ class Monitor:
                 async with sem:
                     try:
                         result = await self.read_post(ident)
-                        self.store.insert(result, bool(previous and result["at"] >= previous - 1800))
+                        # 等待网络期间可能已跨过清理时间，落库前再次检查。
+                        if result["at"] >= self.automatic_since():
+                            self.store.insert(result, bool(previous and result["at"] >= previous - 1800))
                         return True
                     except (httpx.HTTPError, ValueError, KeyError, TypeError, RuntimeError):
                         if self.health.get("oembed", {}).get("retry_at", 0) > now():
@@ -373,9 +436,9 @@ class Monitor:
         self.status("model", provider=settings.provider)
         for target in targets:
             result = decisions[target["id"]]
-            # 推理期间可能已经补全长帖；过时的结论不能覆盖完整正文。
-            latest = self.store.posts("id=?", (target["id"],), 1)[0]
-            if latest["text"] == target["text"]:
+            # 推理期间帖子可能已经清理或补全，仅为仍存在且正文未变的帖子写回结论。
+            latest = self.store.posts("id=?", (target["id"],), 1)
+            if latest and latest[0]["text"] == target["text"]:
                 self.store.done(target["id"], {**result, "provider": settings.provider})
         await self.send_pending()
         # 手动导入可能与正在进行的推理重叠。
@@ -405,7 +468,11 @@ class Monitor:
 
     def snapshot(self):
         rows = self.store.posts()
-        data = overview(self.store.get("events", []), rows, now())
+        # 动态列表只发最近的帖子，日历和统计还需包含更早的重置事件。
+        older = self.store.reset_candidates(rows[-1]) if len(rows) == POST_LIMIT else []
+        data = overview(
+            self.store.get("events", []), rows + older, now(), self.store.get("archived_resets", [])
+        )
         health = dict(self.health)
         for name, due in self.deadlines().items():
             health[name] = {**health.get(name, {}), "next_at": due, "busy": name in self.workers}
@@ -418,4 +485,5 @@ class Monitor:
             "refreshing": bool(self.workers),
             "analyzing": self.running(self.model_worker),
             "settings": self.store.settings.public(),
+            "storage": self.store.stats(),
         }

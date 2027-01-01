@@ -37,10 +37,15 @@ def post_id(url):
     return match[1]
 
 
+def post_time(ident):
+    # 雪花 ID 包含发帖时间，自动核验前即可跳过过期帖子。
+    return ((int(ident) >> 22) + 1288834974657) // 1000
+
+
 def post(ident, text, source, parent=None, verified=False):
-    # 保留字符串 ID，避免 JavaScript 对 19 位数字的舍入。发帖时间取自雪花 ID。
+    # 保留字符串 ID，避免 JavaScript 对 19 位数字的舍入。
     ident = post_id(BASE + str(ident))
-    at = ((int(ident) >> 22) + 1288834974657) // 1000
+    at = post_time(ident)
     if at > now() + 300 or not isinstance(text, str) or not text.strip():
         raise ValueError("帖子时间或正文异常")
     return {
