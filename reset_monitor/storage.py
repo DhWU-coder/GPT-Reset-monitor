@@ -1,0 +1,168 @@
+"""本机配置和持久化。数据库仅由服务事件循环访问。"""
+
+import json
+import os
+import re
+import sqlite3
+import time
+from pathlib import Path
+from typing import Literal
+from urllib.parse import urlsplit
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+
+def home() -> Path:
+    path = Path(os.environ.get("RESET_MONITOR_HOME", "~/.codex-reset-monitor")).expanduser().resolve()
+    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    return path
+
+
+def now() -> int:
+    return int(time.time())
+
+
+class Settings(BaseModel):
+    """空密钥表示沿用已有值，接口从不回显明文。"""
+
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    interval: int = Field(default=120, ge=60, le=3600)
+    provider: Literal["codex", "api", "off"] = "codex"
+    codex_model: str = Field(default="", max_length=100, pattern=r"^[\w./:-]*$")
+    api_model: str = Field(default="gpt-5-mini", min_length=1, max_length=100)
+    base_url: str = "https://api.openai.com/v1"
+    api_key: str = Field(default="", max_length=1024)
+    x_token: str = Field(default="", max_length=1024)
+    x_enabled: bool = False
+    notifications: bool = True
+    quota: bool = True
+
+    @field_validator("base_url")
+    @classmethod
+    def check_url(cls, url: str) -> str:
+        parts = urlsplit(url)
+        local = parts.hostname in ("localhost", "127.0.0.1", "::1")
+        if (
+            not parts.hostname
+            or parts.username
+            or parts.query
+            or parts.fragment
+            or not (parts.scheme == "https" or local and parts.scheme == "http")
+        ):
+            raise ValueError("请使用 HTTPS 地址或本机 HTTP 地址")
+        return url.rstrip("/")
+
+    def public(self) -> dict:
+        return {
+            **self.model_dump(exclude={"api_key", "x_token"}),
+            "has_api_key": bool(self.api_key),
+            "has_x_token": bool(self.x_token),
+        }
+
+
+class Store:
+    def __init__(self, path: Path):
+        self.db = sqlite3.connect(path)
+        self.db.row_factory = sqlite3.Row
+        self.db.executescript("""
+            PRAGMA journal_mode=WAL;
+            CREATE TABLE IF NOT EXISTS state (name TEXT PRIMARY KEY, value TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS posts (
+                id TEXT PRIMARY KEY, at INTEGER NOT NULL, text TEXT NOT NULL,
+                source TEXT NOT NULL, parent TEXT, verified INTEGER DEFAULT 0,
+                analysis TEXT, retry INTEGER DEFAULT 0, attempts INTEGER DEFAULT 0,
+                notify INTEGER DEFAULT 0, checked INTEGER DEFAULT 0
+            );
+            CREATE INDEX IF NOT EXISTS recent ON posts(at DESC);
+        """)
+
+    def get(self, name, default=None):
+        row = self.db.execute("SELECT value FROM state WHERE name=?", (name,)).fetchone()
+        return json.loads(row[0]) if row else default
+
+    def put(self, name, value):
+        with self.db:
+            self.db.execute("INSERT OR REPLACE INTO state VALUES (?, ?)", (name, json.dumps(value)))
+
+    @property
+    def settings(self):
+        return Settings.model_validate(self.get("settings", {}))
+
+    def insert(self, post: dict, notify=False):
+        # 先落库再请求模型。多个采集渠道发现同一帖子只建立一条任务。
+        existing = self.posts("id=?", (post["id"],), 1)
+        if existing:
+            old = existing[0]
+            text, source = old["text"], old["source"]
+            incoming = post["text"]
+
+            # oEmbed 对长文只给出带省略号的开头。仅在前缀一致时保留较完整的正文。
+            def prefix(short, long):
+                def clean(s):
+                    return re.sub(r"https://t\.co/\w+|\s+", "", s)
+
+                return (
+                    short.endswith("…")
+                    and len(short) >= 80
+                    and clean(long).startswith(clean(short[:-1]))
+                )
+
+            if (
+                post["source"] == "X API"
+                or old["source"] != "X API"
+                and (
+                    prefix(text, incoming)
+                    or post["verified"]
+                    and not old["verified"]
+                    and not prefix(incoming, text)
+                )
+            ):
+                text, source = incoming, post["source"]
+            parent = old["parent"] or post.get("parent")
+            verified = old["verified"] or post["verified"]
+            if (text, parent, verified, source) != (
+                old["text"],
+                old["parent"],
+                old["verified"],
+                old["source"],
+            ):
+                with self.db:
+                    self.db.execute(
+                        """UPDATE posts SET source=?,parent=?,verified=?,
+                        analysis=CASE WHEN text=? THEN analysis ELSE NULL END,text=? WHERE id=?""",
+                        (source, parent, verified, text, text, post["id"]),
+                    )
+            return
+        with self.db:
+            self.db.execute(
+                """
+                INSERT INTO posts(id, at, text, source, parent, verified, notify)
+                VALUES (:id, :at, :text, :source, :parent, :verified, :notify)
+            """,
+                {"parent": None, "verified": False, **post, "notify": notify},
+            )
+
+    def posts(self, where="1", args=(), limit=150):
+        # 条件由服务内部固定查询提供，动态参数一律绑定。
+        rows = self.db.execute(
+            f"SELECT * FROM posts WHERE {where} ORDER BY at DESC,id DESC LIMIT ?", (*args, limit)
+        )
+        return [dict(row) | {"analysis": json.loads(row["analysis"] or "null")} for row in rows]
+
+    def done(self, ident, result):
+        with self.db:
+            self.db.execute(
+                "UPDATE posts SET analysis=?,retry=0 WHERE id=?",
+                (json.dumps(result, ensure_ascii=False), ident),
+            )
+
+    def retry(self, ids):
+        # 服务不可用时逐步退避，避免循环消耗额度。
+        with self.db:
+            self.db.executemany(
+                """
+                UPDATE posts SET attempts=attempts+1, retry=?+min(3600,120*(1<<min(attempts,5)))
+                WHERE id=?
+            """,
+                [(now(), ident) for ident in ids],
+            )

@@ -1,0 +1,26 @@
+# 使用可编辑安装，让后台命令始终指向当前仓库。
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "codex-reset-monitor"
+version = "0.1.0"
+description = "Tibo 重置公告与个人 Codex 额度监控"
+requires-python = ">=3.11"
+dependencies = [
+    "fastapi>=0.115,<1",
+    "httpx>=0.28,<1",
+    "pydantic>=2.12,<3",
+    "uvicorn>=0.35,<1",
+    "apscheduler>=3.11,<4",
+]
+
+[project.scripts]
+codex-reset-monitor = "reset_monitor.cli:main"
+
+[tool.setuptools]
+packages = ["reset_monitor"]
+
+[tool.setuptools.package-data]
+reset_monitor = ["static/*", "static/assets/*"]

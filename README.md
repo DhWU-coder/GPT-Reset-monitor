@@ -1,0 +1,53 @@
+# Codex Reset Monitor
+
+在本机跟踪 [Tibo 的 X 动态](https://x.com/thsottiaux) 和个人 Codex 额度。界面使用北京时间，默认地址为 [http://127.0.0.1:8765](http://127.0.0.1:8765)。关闭浏览器后服务继续运行。
+
+## 安装
+
+建议使用 macOS、Python 3.11 及以上、Node.js 22.12 及以上和 npm。默认使用已通过 ChatGPT 登录的 Codex CLI，需要支持 `codex exec --output-schema` 和 `codex app-server --stdio`。可以在设置中改用 Responses API 或关闭模型和个人额度读取。
+
+```bash
+# 在仓库根目录安装并启动
+./install.sh
+codex-reset-monitor start
+```
+
+安装脚本复用或创建 .venv，安装 Python 包、构建前端，并在 ~/.local/bin 中创建命令链接。该目录需要在 PATH 中，也可以直接使用 .venv/bin/codex-reset-monitor。更新代码后重新安装并执行 restart。
+
+## 管理后台
+
+```bash
+# 在任意目录运行，重复启动会显示现有进程
+codex-reset-monitor start
+codex-reset-monitor status
+codex-reset-monitor stop
+codex-reset-monitor restart
+
+# 修改端口后，后续启动会沿用新端口
+codex-reset-monitor restart --port 8877
+```
+
+服务只监听 127.0.0.1。进程通过文件锁和健康检查核验身份，端口占用时会提示更换端口。机器休眠时暂停检查，重启电脑后需重新执行 start。日志和数据库位于 ~/.codex-reset-monitor/ 下的 monitor.log 和 monitor.sqlite3。可设置 RESET_MONITOR_HOME 使用独立数据目录，同一实例的管理命令需要使用相同目录。
+
+## 监控方式
+
+- 默认每 120 秒检查一次，可在设置中改为 60 至 3600 秒。采集端合并 [Codex Reset 时间线](https://codex-reset.com/api/feed) 的主帖、回复、上下文，通过 [X oEmbed](https://publish.x.com/) 核对原帖。长帖的嵌入版本可能被截断，前缀匹配时保留时间线中的较长版本。公众来源有延迟和漏报风险。
+- [NextReset 开放数据](https://nextreset.org/developers/) 提供历史事件和补充证据。日历按公告或确认时间标记，重置卡单独统计。未被历史源收录的新公告可能来自模型判断。历史间隔仅供参考。
+- 「分析帖子」支持粘贴 Tibo 的单帖链接，例如 [新年重置公告](https://x.com/thsottiaux/status/2138805081932001443)。只请求固定的 X 接口，并核对作者。已分析过的相同内容复用结果。
+- 如需直接获取作者时间线，可以在设置中单独开启 [X API](https://docs.x.com/x-api/users/get-posts) 并填写 Bearer Token。该渠道默认关闭，开启后按 [X 官方规则](https://docs.x.com/x-api/getting-started/pricing) 计费。首轮取最近 10 条，后续用 since_id 增量读取，保留回复和引用。
+- 首次从合并时间线取最新 12 条分析，另补近期事件证据。此后只对新帖、补全的正文和失败任务调用模型。最近 150 条在面板显示。模型失败时数据保留并逐步延长重试间隔。首次同步和手动导入不弹通知，近期新增、核验成功且模型判定与重置有关的帖子会触发 macOS 系统通知。实际显示取决于系统的通知权限和专注模式。
+- 模型只接收公开帖子及相关上下文。Codex CLI 模式使用只读临时会话，会消耗登录账号的额度。API 模式要求支持 [Responses API 结构化输出](https://developers.openai.com/api/docs/guides/structured-outputs)，填写包含版本路径的 API 地址、密钥和模型名。更换 API 地址需重新输入密钥。可选密钥以明文保存在仅当前用户可读写的本地数据库中，请勿分享数据目录或对外转发服务端口。
+- 只有明确时刻才显示额外重置倒计时，时间到后仍等待公告。个人周期、剩余额度和重置卡数量通过 [Codex App Server](https://learn.chatgpt.com/docs/app-server) 的 account/rateLimits/read 只读获取。剩余额度增加可能来自常规周期、额度调整或额外重置，无法仅凭公告判断个人到账时间。程序不会使用重置卡。
+
+## 开发与验证
+
+后端使用 FastAPI、APScheduler 和 SQLite。前端使用 Vue 3、TypeScript、Tailwind CSS 和 ECharts。编译产物由后端直接托管。
+
+```bash
+# 构建面板并执行离线回归测试
+npm --prefix web ci
+npm --prefix web run build
+.venv/bin/python -m unittest discover -s tests -v
+```
+
+测试用固定样本与模拟接口检查预告、时间换算、取消、去重、缓存、通知、API 和安全边界。它们不会发送真实通知或调用计费服务。

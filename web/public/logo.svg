@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 44 44" fill="none">
+  <!-- 环形箭头与实时波形 -->
+  <defs><linearGradient id="a" x2="1" y2="1"><stop stop-color="#c9bfff"/><stop offset="1" stop-color="#8061ff"/></linearGradient></defs>
+  <g stroke="url(#a)" stroke-width="3.7" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M6.5 16a16.5 16.5 0 0 1 30.9 0M37.5 28A16.5 16.5 0 0 1 6 27M37.5 7.5V16h-8.6"/>
+    <path d="M3 22h11l4.8-8 6.3 16 4.3-8H41" stroke-width="3"/>
+  </g>
+</svg>
